@@ -24,7 +24,6 @@ class SpeechRecognizerManager(private val context: Context) {
     private val _isStarting = mutableStateOf(false)
     val isStarting: State<Boolean> = _isStarting
 
-    // This represents the overall "ON" state of the transcriber
     private val _isActive = mutableStateOf(false)
     val isActive: State<Boolean> = _isActive
 
@@ -48,12 +47,8 @@ class SpeechRecognizerManager(private val context: Context) {
         override fun onError(error: Int) {
             _isListening.value = false
             _isStarting.value = false
+            _isActive.value = false 
             Log.d("SpeechManager", "Error: $error")
-            
-            // If the user hasn't tapped "Stop", restart automatically after a pause or error
-            if (_isActive.value) {
-                restartListening()
-            }
         }
 
         override fun onResults(results: Bundle?) {
@@ -63,11 +58,7 @@ class SpeechRecognizerManager(private val context: Context) {
                 _partialText.value = ""
             }
             _isListening.value = false
-            
-            // Continue listening if the mode is still active
-            if (_isActive.value) {
-                restartListening()
-            }
+            _isActive.value = false 
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -107,22 +98,20 @@ class SpeechRecognizerManager(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            
+            // Enable Auto-Punctuation for better natural transcription
+            putExtra("android.speech.extra.ENABLE_AUTOPUNCTUATION", true)
+            
+            // Shorten the silence length so it stops and finalizes immediately
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
         }
         try {
             speechRecognizer.startListening(intent)
         } catch (e: Exception) {
             _isStarting.value = false
-            if (_isActive.value) restartListening()
+            _isActive.value = false
         }
-    }
-
-    private fun restartListening() {
-        mainHandler.removeCallbacksAndMessages(null)
-        mainHandler.postDelayed({
-            if (_isActive.value) {
-                startListeningInternal()
-            }
-        }, 100) 
     }
 
     fun stopListening() {
