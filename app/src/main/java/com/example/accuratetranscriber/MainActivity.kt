@@ -15,20 +15,27 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -43,7 +50,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.accuratetranscriber.ui.theme.AccurateTranscriberTheme
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private lateinit var speechManager: SpeechRecognizerManager
@@ -174,62 +180,32 @@ fun TranscriptionScreen(speechManager: SpeechRecognizerManager) {
     
     val partialText by speechManager.partialText
     val latestResult by speechManager.latestResult
-    val isListening by speechManager.isListening
-    val isStarting by speechManager.isStarting
     val isActive by speechManager.isActive
+    val isModelLoaded by speechManager.isModelLoaded
+    val error by speechManager.error
 
     val transcriptionHistory = remember { mutableStateListOf<String>() }
 
     LaunchedEffect(latestResult) {
         latestResult?.let { result ->
-            var textToAdd = result.text.trim()
-            if (textToAdd.isEmpty()) return@let
-
-            // 0. Manual Command Mapping (Only Period and Comma)
-            textToAdd = textToAdd
-                .replace(Regex("(?i)\\s*\\bperiod\\b"), ".")
-                .replace(Regex("(?i)\\s*\\bcomma\\b"), ",")
-
-            // 1. Smart Capitalization based on history
-            val fullTextSoFar = transcriptionHistory.joinToString("")
-            val shouldCap = fullTextSoFar.isEmpty() || 
-                           fullTextSoFar.trimEnd().last() in listOf('.', '?', '!', '\n')
-            
-            if (shouldCap) {
-                val firstLetterIndex = textToAdd.indexOfFirst { it.isLetter() }
-                if (firstLetterIndex != -1) {
-                    textToAdd = textToAdd.substring(0, firstLetterIndex) +
-                            textToAdd[firstLetterIndex].uppercase() +
-                            textToAdd.substring(firstLetterIndex + 1)
-                }
+            val formatted = TextFormatter.format(result.text, transcriptionHistory)
+            if (formatted.isNotEmpty()) {
+                transcriptionHistory.add(formatted)
             }
+        }
+    }
 
-            // 2. Smart terminal punctuation
-            if (textToAdd.isNotEmpty() && textToAdd.last() !in listOf('.', '?', '!', ',', ';', ':', '\n')) {
-                textToAdd += "."
-            }
-
-            // 3. Spacing logic
-            val needsSpace = transcriptionHistory.isNotEmpty() &&
-                             !textToAdd.startsWith("\n") && 
-                             !textToAdd.startsWith(".") && 
-                             !textToAdd.startsWith(",") && 
-                             !textToAdd.startsWith("?") &&
-                             !transcriptionHistory.last().endsWith("\n") &&
-                             !transcriptionHistory.last().endsWith(" ")
-            
-            val entry = if (needsSpace) " $textToAdd" else textToAdd
-            transcriptionHistory.add(entry)
+    LaunchedEffect(error) {
+        error?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
         }
     }
 
     TranscriptionScreenContent(
         partialText = partialText,
         transcriptionHistory = transcriptionHistory,
-        isListening = isListening,
-        isStarting = isStarting,
         isActive = isActive,
-        hasPermission = true,
+        isModelLoaded = isModelLoaded,
         onCopyAll = {
             if (transcriptionHistory.isNotEmpty()) {
                 val fullText = transcriptionHistory.joinToString("")
@@ -239,16 +215,19 @@ fun TranscriptionScreen(speechManager: SpeechRecognizerManager) {
                 Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
             }
         },
-        onClearAll = {
-            transcriptionHistory.clear()
-        },
+        onClearAll = { transcriptionHistory.clear() },
         onUndo = {
             if (transcriptionHistory.isNotEmpty()) {
                 transcriptionHistory.removeAt(transcriptionHistory.size - 1)
             }
         },
-        onRequestPermission = { /* Handled in MainActivity */ },
-        onToggleListening = { speechManager.toggleListening() }
+        onToggleListening = {
+            if (isActive) {
+                speechManager.stopListening()
+            } else {
+                speechManager.startListening()
+            }
+        }
     )
 }
 
@@ -257,24 +236,18 @@ fun TranscriptionScreen(speechManager: SpeechRecognizerManager) {
 fun TranscriptionScreenContent(
     partialText: String,
     transcriptionHistory: List<String>,
-    isListening: Boolean,
-    isStarting: Boolean,
     isActive: Boolean,
-    hasPermission: Boolean,
+    isModelLoaded: Boolean,
     onCopyAll: () -> Unit,
     onClearAll: () -> Unit,
     onUndo: () -> Unit,
-    onRequestPermission: () -> Unit,
     onToggleListening: () -> Unit
 ) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Accurate Transcriber", fontWeight = FontWeight.Bold) },
+                title = { Text("Offline Transcriber", fontWeight = FontWeight.Bold) },
                 actions = {
-                    IconButton(onClick = onUndo, enabled = transcriptionHistory.isNotEmpty()) {
-                        Icon(Icons.Default.Undo, contentDescription = "Undo Last")
-                    }
                     IconButton(onClick = onClearAll) {
                         Icon(Icons.Default.ClearAll, contentDescription = "Clear All")
                     }
@@ -288,12 +261,10 @@ fun TranscriptionScreenContent(
         TranscriptionBody(
             partialText = partialText,
             transcriptionHistory = transcriptionHistory,
-            isListening = isListening,
-            isStarting = isStarting,
             isActive = isActive,
-            hasPermission = hasPermission,
-            onRequestPermission = onRequestPermission,
+            isModelLoaded = isModelLoaded,
             onToggleListening = onToggleListening,
+            onUndo = onUndo,
             modifier = Modifier.padding(innerPadding)
         )
     }
@@ -303,12 +274,10 @@ fun TranscriptionScreenContent(
 fun TranscriptionBody(
     partialText: String,
     transcriptionHistory: List<String>,
-    isListening: Boolean,
-    isStarting: Boolean,
     isActive: Boolean,
-    hasPermission: Boolean,
-    onRequestPermission: () -> Unit,
+    isModelLoaded: Boolean,
     onToggleListening: () -> Unit,
+    onUndo: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scrollState = rememberScrollState()
@@ -327,9 +296,22 @@ fun TranscriptionBody(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp))
+                .background(
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), 
+                    RoundedCornerShape(16.dp)
+                )
                 .padding(16.dp)
         ) {
+            if (transcriptionHistory.isEmpty() && partialText.isEmpty()) {
+                Text(
+                    text = "Your transcription will appear here...",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.align(Alignment.Center),
+                    textAlign = TextAlign.Center
+                )
+            }
+
             SelectionContainer {
                 Column(
                     modifier = Modifier
@@ -337,30 +319,25 @@ fun TranscriptionBody(
                         .verticalScroll(scrollState)
                 ) {
                     val annotatedString = buildAnnotatedString {
-                        // All but the last input in standard color
                         if (transcriptionHistory.size > 1) {
                             append(transcriptionHistory.dropLast(1).joinToString(""))
                         }
                         
-                        // Last finalized input in a different color (e.g., Primary)
                         if (transcriptionHistory.isNotEmpty()) {
-                            withStyle(style = SpanStyle(color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)) {
+                            withStyle(style = SpanStyle(color = MaterialTheme.colorScheme.onSurface)) {
                                 append(transcriptionHistory.last())
                             }
                         }
                         
-                        // Partial text (active speaking) in gray
                         if (partialText.isNotEmpty()) {
                             val fullTextSoFar = transcriptionHistory.joinToString("")
                             if (fullTextSoFar.isNotEmpty() && !fullTextSoFar.endsWith(" ") && !fullTextSoFar.endsWith("\n")) {
                                 append(" ")
                             }
                             
-                            val displayPartial = partialText.replaceFirstChar { 
-                                if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() 
-                            }
+                            val displayPartial = TextFormatter.formatPartial(partialText)
 
-                            withStyle(style = SpanStyle(color = Color.Gray.copy(alpha = 0.6f))) {
+                            withStyle(style = SpanStyle(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f), fontWeight = FontWeight.Bold)) {
                                 append(displayPartial)
                             }
                         }
@@ -369,52 +346,93 @@ fun TranscriptionBody(
                     Text(
                         text = annotatedString,
                         style = MaterialTheme.typography.bodyLarge.copy(
-                            lineHeight = 24.sp,
-                            fontSize = 18.sp
+                            lineHeight = 26.sp,
+                            fontSize = 20.sp
                         )
                     )
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(32.dp))
 
-        val buttonColor by animateColorAsState(
-            targetValue = when {
-                isActive && isListening -> Color.Red
-                isActive && isStarting -> Color.DarkGray
-                isActive -> Color.Red
-                else -> MaterialTheme.colorScheme.primary
-            },
-            label = "ButtonColor"
-        )
-
-        val buttonText = when {
-            isActive && isListening -> "LISTENING..."
-            isActive && isStarting -> "STARTING..."
-            isActive -> "STOPPING..."
-            else -> "START TRANSCRIBING"
-        }
-
-        Button(
-            onClick = { if (hasPermission) onToggleListening() else onRequestPermission() },
-            modifier = Modifier
-                .height(80.dp)
-                .fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(containerColor = buttonColor),
-            shape = RoundedCornerShape(20.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(24.dp)
         ) {
-            Text(
-                text = buttonText,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold
+            // Undo button near the mic for quick corrections while listening
+            FilledTonalIconButton(
+                onClick = onUndo,
+                enabled = transcriptionHistory.isNotEmpty(),
+                modifier = Modifier.size(56.dp)
+            ) {
+                Icon(Icons.Default.Undo, contentDescription = "Undo Last", modifier = Modifier.size(28.dp))
+            }
+
+            MicButton(
+                isActive = isActive,
+                isEnabled = isModelLoaded,
+                onClick = onToggleListening
             )
+            
+            // Empty space or another button to balance the row
+            Spacer(modifier = Modifier.size(56.dp))
         }
 
+        Spacer(modifier = Modifier.height(16.dp))
+
+        StatusIndicator(isModelLoaded = isModelLoaded, isActive = isActive)
+    }
+}
+
+@Composable
+fun MicButton(
+    isActive: Boolean,
+    isEnabled: Boolean,
+    onClick: () -> Unit
+) {
+    val scale by animateFloatAsState(if (isActive) 1.2f else 1f, label = "ButtonScale")
+    val color by animateColorAsState(if (isActive) Color.Red else MaterialTheme.colorScheme.primary, label = "ButtonColor")
+
+    Box(
+        modifier = Modifier
+            .size(100.dp)
+            .scale(scale)
+            .clip(CircleShape)
+            .background(color)
+            .clickable(enabled = isEnabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = if (isActive) Icons.Default.Stop else Icons.Default.Mic,
+            contentDescription = if (isActive) "Stop" else "Mic",
+            modifier = Modifier.size(48.dp),
+            tint = Color.White
+        )
+    }
+}
+
+@Composable
+fun StatusIndicator(isModelLoaded: Boolean, isActive: Boolean) {
+    val text = when {
+        !isModelLoaded -> "Initializing Model..."
+        isActive -> "Listening... Tap to stop"
+        else -> "Tap to Start"
+    }
+    
+    val color = if (isActive) Color.Red else MaterialTheme.colorScheme.primary
+
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
-            text = if (isActive) "Listening... Speak now." else "Tap to start transcribing your speech.",
+            text = text,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = color
+        )
+        Text(
+            text = if (!isModelLoaded) "Please wait a moment." else "Transcription is fully offline.",
             style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(top = 8.dp)
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }
@@ -426,14 +444,11 @@ private fun TranscriptionScreenPreview() {
         TranscriptionScreenContent(
             partialText = "Listening...",
             transcriptionHistory = listOf("This is your first sentence.", " This is the last one."),
-            isListening = true,
-            isStarting = false,
             isActive = true,
-            hasPermission = true,
+            isModelLoaded = true,
             onCopyAll = {},
             onClearAll = {},
             onUndo = {},
-            onRequestPermission = {},
             onToggleListening = {}
         )
     }

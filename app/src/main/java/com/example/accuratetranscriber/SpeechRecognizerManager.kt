@@ -1,28 +1,27 @@
 package com.example.accuratetranscriber
 
 import android.content.Context
-import android.content.Intent
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
-import java.util.Locale
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import org.vosk.android.StorageService
+import java.io.IOException
 
 class SpeechRecognizerManager(private val context: Context) {
 
-    private val speechRecognizer: SpeechRecognizer = SpeechRecognizer.createSpeechRecognizer(context)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    
-    private val _isListening = mutableStateOf(false)
-    val isListening: State<Boolean> = _isListening
+    companion object {
+        private const val TAG = "SpeechManager"
+        private const val MODEL_NAME = "vosk-model-small-en-in-0.4"
+        private const val SAMPLE_RATE = 16000.0f
+    }
 
-    private val _isStarting = mutableStateOf(false)
-    val isStarting: State<Boolean> = _isStarting
+    private var model: Model? = null
+    private var speechService: SpeechService? = null
 
     private val _isActive = mutableStateOf(false)
     val isActive: State<Boolean> = _isActive
@@ -33,98 +32,102 @@ class SpeechRecognizerManager(private val context: Context) {
     private val _partialText = mutableStateOf("")
     val partialText: State<String> = _partialText
 
-    private var recognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {
-            _isStarting.value = false
-            _isListening.value = true
-        }
-        override fun onBeginningOfSpeech() {}
-        override fun onRmsChanged(rmsdB: Float) {}
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {
-            _isListening.value = false
-        }
-        override fun onError(error: Int) {
-            _isListening.value = false
-            _isStarting.value = false
-            _isActive.value = false 
-            Log.d("SpeechManager", "Error: $error")
-        }
+    private val _isModelLoaded = mutableStateOf(false)
+    val isModelLoaded: State<Boolean> = _isModelLoaded
 
-        override fun onResults(results: Bundle?) {
-            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            if (!matches.isNullOrEmpty()) {
-                _latestResult.value = TranscriptionResult(matches[0])
+    private val _error = mutableStateOf<String?>(null)
+    val error: State<String?> = _error
+
+    private val recognitionListener = object : RecognitionListener {
+        override fun onResult(hypothesis: String) {
+            val text = parseVoskResult(hypothesis, "text")
+            if (text.isNotEmpty()) {
+                _latestResult.value = TranscriptionResult(text)
                 _partialText.value = ""
             }
-            _isListening.value = false
-            _isActive.value = false 
         }
 
-        override fun onPartialResults(partialResults: Bundle?) {
-            val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            if (!matches.isNullOrEmpty()) {
-                _partialText.value = matches[0]
+        override fun onPartialResult(hypothesis: String) {
+            _partialText.value = parseVoskResult(hypothesis, "partial")
+        }
+
+        override fun onFinalResult(hypothesis: String) {
+            val text = parseVoskResult(hypothesis, "text")
+            if (text.isNotEmpty()) {
+                _latestResult.value = TranscriptionResult(text)
+                _partialText.value = ""
             }
+            // In toggle mode, we don't automatically stop on final result
+            // unless the user explicitly stops or an error occurs.
         }
 
-        override fun onEvent(eventType: Int, params: Bundle?) {}
+        override fun onError(exception: Exception) {
+            Log.e(TAG, "Vosk Error", exception)
+            _error.value = exception.message
+            _isActive.value = false
+        }
+
+        override fun onTimeout() {
+            // Usually not used in continuous listening
+        }
     }
 
     init {
-        speechRecognizer.setRecognitionListener(recognitionListener)
+        initModel()
     }
 
-    fun toggleListening() {
-        if (_isActive.value) {
-            stopListening()
-        } else {
-            startListening()
+    private fun initModel() {
+        _error.value = null
+        StorageService.unpack(context, MODEL_NAME, "model",
+            { model: Model ->
+                this.model = model
+                _isModelLoaded.value = true
+            },
+            { exception: IOException ->
+                Log.e(TAG, "Failed to unpack model: $MODEL_NAME", exception)
+                _error.value = "Failed to load offline model."
+            })
+    }
+
+    private fun parseVoskResult(json: String, key: String): String {
+        return try {
+            JSONObject(json).optString(key, "")
+        } catch (e: Exception) { "" }
+    }
+
+    fun startListening() {
+        val currentModel = model ?: run {
+            _error.value = "Model not ready"
+            return
         }
-    }
 
-    private fun startListening() {
+        if (_isActive.value) return
+
         _isActive.value = true
         _latestResult.value = null
         _partialText.value = ""
-        startListeningInternal()
-    }
+        _error.value = null
 
-    private fun startListeningInternal() {
-        speechRecognizer.cancel()
-        _isStarting.value = true
-        
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            
-            // Enable Auto-Punctuation for better natural transcription
-            putExtra("android.speech.extra.ENABLE_AUTOPUNCTUATION", true)
-            
-            // Shorten the silence length so it stops and finalizes immediately
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
-        }
         try {
-            speechRecognizer.startListening(intent)
+            val recognizer = Recognizer(currentModel, SAMPLE_RATE)
+            speechService = SpeechService(recognizer, SAMPLE_RATE)
+            speechService?.startListening(recognitionListener)
         } catch (e: Exception) {
-            _isStarting.value = false
+            Log.e(TAG, "Recognizer initialization failed", e)
+            _error.value = "Mic initialization failed"
             _isActive.value = false
         }
     }
 
     fun stopListening() {
+        if (!_isActive.value) return
         _isActive.value = false
-        mainHandler.removeCallbacksAndMessages(null)
-        speechRecognizer.stopListening()
-        speechRecognizer.cancel()
-        _isListening.value = false
-        _isStarting.value = false
+        speechService?.stop()
+        speechService = null
     }
-    
+
     fun destroy() {
-        mainHandler.removeCallbacksAndMessages(null)
-        speechRecognizer.destroy()
+        speechService?.stop()
+        speechService?.shutdown()
     }
 }
